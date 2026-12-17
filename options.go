@@ -70,6 +70,8 @@ func WithReplicas(pools ...*sql.DB) Option {
 
 // WithStickyWrites sends a context's reads to the primary for d after each of its
 // writes, so that replication lag cannot hide what it just wrote.
+// Every raw statement starts the window, even a SELECT, since a query
+// that returns rows can also write.
 func WithStickyWrites(d time.Duration) Option { return func(s *settings) { s.sticky = d } }
 
 // WithStrict makes a query fail if a result column has no field, which usually

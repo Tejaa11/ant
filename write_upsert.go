@@ -1693,6 +1693,9 @@ func (t *Table[T]) Truncate(ctx context.Context) error {
 		t.state.withTable(ctx, model.Table),
 		dialect.SyntaxOf(t.state.dialect).TruncateCommand()+name,
 	)
+	if err == nil {
+		t.state.wrote()
+	}
 
 	return err
 }

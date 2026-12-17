@@ -105,6 +105,8 @@ func (r *RawQuery[T]) rows(ctx context.Context) (exec.Rows, error) {
 		return nil, err
 	}
 
+	s.wrote()
+
 	if t := reflect.TypeFor[T](); !meta.IsValue(t) {
 		if err := s.checkColumns(rows, meta.OfType(t)); err != nil {
 			return nil, err
@@ -161,6 +163,8 @@ func (r *RawQuery[T]) Exec(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+
+	s.wrote()
 
 	return result.RowsAffected()
 }

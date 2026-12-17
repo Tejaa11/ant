@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/skudra-go/ant/dialect"
@@ -25,6 +26,7 @@ type txState struct {
 	done         bool
 	interceptors []exec.Interceptor
 	detailed     bool
+	wrote        atomic.Bool // a write in this transaction needs a fresh sticky window on commit
 	// lost is set when the database ended the transaction on its own, as a
 	// deadlock does on MySQL and SQL Server, which ant learns when returning to
 	// a savepoint fails. Statements on it are refused, since database/sql would
@@ -532,9 +534,13 @@ func joinCleanup(err, cleanup error) error {
 // panics after the commit. If the context it began with has ended, it rolls
 // back instead, as database/sql does. A transaction from UseTx began
 // elsewhere, and has neither.
-func (t *txState) commit(ctx context.Context) error {
+func (t *txState) commit(ctx context.Context, s *state) error {
 	defer func() {
 		if t.end == txCommitted {
+			if t.wrote.Load() {
+				s.wrote()
+			}
+
 			t.committed(ctx)
 		}
 	}()
@@ -720,7 +726,12 @@ func (s *state) transactHooked(
 		return joinCleanup(err, t.rollback(ctx))
 	}
 
-	if err := t.commit(ctx); err != nil {
+	// SaveChanges records its write on the parent before opening this
+	// transaction. Refresh the window on commit even if no hook wrote
+	// through the child and the original window has already expired.
+	t.wrote.Store(true)
+
+	if err := t.commit(ctx, s); err != nil {
 		t.abort(ctx)
 
 		return err
@@ -1135,7 +1146,7 @@ func runTx[DB any](ctx context.Context, s *state, o txOptions, f func(tx *DB) er
 
 	t.done = true
 
-	if err := t.commit(ctx); err != nil {
+	if err := t.commit(ctx, s); err != nil {
 		t.abort(ctx)
 
 		return err
@@ -1381,7 +1392,7 @@ func (c *Context) Commit() error {
 
 	t.done = true
 
-	if err := t.commit(t.ctx); err != nil {
+	if err := t.commit(t.ctx, c.state); err != nil {
 		t.abort(context.Background())
 
 		return err
