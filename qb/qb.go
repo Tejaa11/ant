@@ -66,6 +66,10 @@ func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 // Star is the * in COUNT(*).
 type Star struct{}
 
+// Now is the database's current time, to compare a stored time with: CURRENT_TIMESTAMP,
+// or what Syntax.Now gives.
+type Now struct{}
+
 // Default is the DEFAULT keyword in an INSERT.
 type Default struct{}
 
@@ -143,6 +147,7 @@ func (Row) expr()      {}
 func (Column) expr()   {}
 func (Param) expr()    {}
 func (Star) expr()     {}
+func (Now) expr()      {}
 func (Default) expr()  {}
 func (Func) expr()     {}
 func (Fragment) expr() {}
@@ -317,6 +322,14 @@ func Aliased(c Cond, table *TableRef, alias string) Cond {
 		return Or{aliasedConds(c.Children, table, alias)}
 	case Not:
 		return Not{Aliased(c.Child, table, alias)}
+	case JSONHasKey:
+		c.Doc = expr(c.Doc)
+
+		return c
+	case JSONContains:
+		c.Doc = expr(c.Doc)
+
+		return c
 	case Exists:
 		if !c.Relation {
 			return c
@@ -409,6 +422,14 @@ func aliasedExpr(e Expr, table *TableRef, alias string) Expr {
 		return Cast{expr(e.Value), e.Type, e.Enum}
 	case Row:
 		return Row{aliasedExprs(e.Values, table, alias)}
+	case JSONValue:
+		e.Doc = expr(e.Doc)
+
+		return e
+	case JSONLength:
+		e.Doc = expr(e.Doc)
+
+		return e
 	}
 
 	return e

@@ -3,7 +3,6 @@ package ant
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -117,8 +116,10 @@ func (c *Conflict) DoNothing() *Conflict {
 }
 
 // DoUpdate overwrites only the named columns of the existing row. By default,
-// every column except the key and the constraint's own is overwritten, with the
-// entity's values, including a zero the insert leaves to a column's default.
+// every column except the key, the constraint's own and the soft delete's
+// DeletedAt is overwritten, with the entity's values, including a zero the
+// insert leaves to a column's default. So an upsert does not bring back a
+// soft-deleted row unless DoUpdate names DeletedAt.
 func (c *Conflict) DoUpdate(fields ...FieldRef) *Conflict {
 	n := *c
 	n.update = slices.Clone(c.update)
@@ -201,7 +202,11 @@ func (c *Conflict) clause(
 	names := c.update
 	if len(names) == 0 && len(c.set) == 0 {
 		for _, f := range model.Updatable() {
-			if slices.Contains(c.columns, f.Column) || f == model.Version || f == model.Updated {
+			// The soft delete stays as it is: written with the rest, the
+			// entity's zero DeletedAt brought a deleted row back (#380). Name it
+			// in DoUpdate to restore the row on purpose.
+			if slices.Contains(c.columns, f.Column) || f == model.Version || f == model.Updated ||
+				f == model.SoftDelete {
 				continue
 			}
 
@@ -620,7 +625,7 @@ func (t *Table[T]) upsertRows(
 	stmt *qb.Insert,
 	e unsafe.Pointer,
 	checked bool,
-) (*sql.Rows, error) {
+) (exec.Rows, error) {
 	if t.state.dialect.SupportsReturning() && !dialect.SyntaxOf(t.state.dialect).DuplicateKey {
 		stmt.Returning = storedColumns(model)
 
@@ -635,7 +640,19 @@ func (t *Table[T]) upsertRows(
 		)
 	}
 
-	changed, err := t.state.runOn(ctx, to, stmt)
+	text, args, err := t.state.dialect.Render(qb.Contextual{Context: ctx, Statement: stmt})
+	if err != nil {
+		return nil, err
+	}
+
+	t.state.wrote()
+
+	result, err := to.ExecContext(ctx, text, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	changed, err := result.RowsAffected()
 
 	switch {
 	case err != nil:
@@ -644,6 +661,21 @@ func (t *Table[T]) upsertRows(
 	// copy's version, turned the update down.
 	case changed == 0 && (len(stmt.Conflict.Set) == 0 || checked):
 		return nil, ErrNotFound
+	}
+
+	// A conflict on a generated key the entity left zero reads the row back by a
+	// key it does not have: an inserted row, which MySQL counts as one, has the
+	// key LastInsertId gives.
+	if key := model.Key(); changed == 1 && key != nil && key.FromDatabase() &&
+		key.Value(e).IsZero() && slices.Contains(stmt.Conflict.Columns, key.Column) {
+		id, err := result.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+
+		if err := assignKey(key, e, id); err != nil {
+			return nil, err
+		}
 	}
 
 	read := &qb.Select{Columns: storedColumns(model), From: qb.Source{Table: model.Table}}
@@ -676,7 +708,8 @@ type insertOptions struct {
 // InsertOption configures InsertMany and InsertFrom.
 type InsertOption func(*insertOptions)
 
-// BatchSize sets the most rows in one statement. The default is 1000.
+// BatchSize sets the most rows in one statement. The default is 1000, which is
+// also the most SQL Server takes in one.
 func BatchSize(n int) InsertOption { return func(o *insertOptions) { o.batch = n } }
 
 // WithConflict applies a Conflict to every row of InsertMany or InsertFrom.
@@ -710,6 +743,11 @@ func (t *Table[T]) InsertMany(
 
 	if o.batch < 1 {
 		return 0, fmt.Errorf("ant: batch size %d", o.batch)
+	}
+
+	// A batch is one VALUES list, which SQL Server takes up to 1000 rows of.
+	if most := dialect.SyntaxOf(t.state.dialect).MaxRows; most > 0 {
+		o.batch = min(o.batch, most)
 	}
 
 	if o.conflict != nil && o.conflict.err != nil {
@@ -758,10 +796,14 @@ func (t *Table[T]) InsertMany(
 
 	groups := keyGroups(model, entities)
 
+	// Without DEFAULT in a VALUES list, as on SQLite, a statement leaves out the
+	// columns its rows leave to their defaults, so its rows must agree on them.
+	noDefault := !dialect.Supports(t.state.dialect, dialect.DefaultKeyword)
+
 	// Without a conflict, the rows of a group leave the same columns to their
 	// defaults, so what to read back is the same for all of them. DoNothing
 	// writes no update, so its rows need no such split.
-	if o.conflict == nil || !o.conflict.nothing {
+	if noDefault || o.conflict == nil || !o.conflict.nothing {
 		groups = defaultGroups(model, groups)
 	}
 
@@ -769,6 +811,10 @@ func (t *Table[T]) InsertMany(
 		for _, group := range groups {
 			generated := key != nil && key.Generated && key.Value(unsafe.Pointer(group[0])).IsZero()
 			columns := insertColumns(model, generated)
+
+			if noDefault {
+				columns = withoutZeroDefaults(columns, unsafe.Pointer(group[0]))
+			}
 
 			// With a conflict, rows may be skipped or meet a stored row, so
 			// nothing is read back but the key, as the doc says.
@@ -802,8 +848,9 @@ func (t *Table[T]) InsertMany(
 				dialect.SyntaxOf(t.state.dialect).ParameterLimit()/max(len(columns), 1),
 			)
 
-			if generated && o.conflict == nil && !t.state.dialect.SupportsReturning() {
-				size = 1 // LastInsertId reports one key
+			if generated && o.conflict == nil && !t.state.dialect.SupportsReturning() ||
+				len(columns) == 0 {
+				size = 1 // LastInsertId reports one key; DEFAULT VALUES is one row
 			}
 
 			for batch := range slices.Chunk(group, size) {
@@ -916,6 +963,10 @@ func (t *Table[T]) insertReadingBack(
 
 	limit := dialect.SyntaxOf(t.state.dialect).ParameterLimit()
 	size = min(size, limit/max(len(columns), 1))
+
+	if len(columns) == 0 {
+		size = 1 // DEFAULT VALUES is one row
+	}
 
 	if given {
 		// The SELECT binds each key twice: to find the row, and to name it.
@@ -1134,7 +1185,9 @@ func keyGroups[T any](model *meta.Model, entities []*T) [][]*T {
 // defaultGroups splits each group by which columns with a default its entities
 // leave zero. The insert leaves those to the database, and a conflict's update
 // writes what the rows hold there instead, so each statement holds rows that
-// leave the same columns zero, and its update writes their zero.
+// leave the same columns zero, and its update writes their zero. A database
+// without DEFAULT in a VALUES list needs the same split, since each statement
+// leaves those columns out.
 func defaultGroups[T any](model *meta.Model, groups [][]*T) [][]*T {
 	var defaulted []*meta.Field
 
@@ -1180,6 +1233,14 @@ func defaultGroups[T any](model *meta.Model, groups [][]*T) [][]*T {
 	return out
 }
 
+// withoutZeroDefaults returns columns without those that have a default the
+// entity leaves zero, which the database then fills, as Insert leaves them out.
+func withoutZeroDefaults(columns []*meta.Field, entity unsafe.Pointer) []*meta.Field {
+	return slices.DeleteFunc(slices.Clone(columns), func(f *meta.Field) bool {
+		return f.Default && f.Value(entity).IsZero()
+	})
+}
+
 func insertColumns(model *meta.Model, generated bool) []*meta.Field {
 	if !generated {
 		return model.Writable()
@@ -1207,6 +1268,10 @@ func insertRows[T any](model *meta.Model, batch []*T, columns []*meta.Field) *qb
 
 	for i, e := range batch {
 		stmt.Rows[i] = values.row(i, columns, unsafe.Pointer(e))
+	}
+
+	if len(columns) == 0 {
+		stmt.Rows = nil // a row of only defaults is DEFAULT VALUES
 	}
 
 	return stmt
@@ -1254,7 +1319,7 @@ func (t *Table[T]) insertBatch(
 			return 0, err
 		}
 
-		result, err := to.ExecContext(ctx, text, args...)
+		result, err := to.ExecContext(t.state.withTable(ctx, stmt.Table), text, args...)
 		if err != nil {
 			return 0, err
 		}
@@ -1274,7 +1339,7 @@ func (t *Table[T]) insertBatch(
 		return 0, err
 	}
 
-	rows, err := to.QueryContext(ctx, text, args...)
+	rows, err := to.QueryContext(t.state.withTable(ctx, stmt.Table), text, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -1302,7 +1367,9 @@ func (t *Table[T]) insertBatch(
 
 // InsertFrom inserts the rows of a projection, and returns how many. The
 // projection's mappings name the columns. Automatic timestamps, the initial
-// version, and the discriminator are filled when their mapping is omitted.
+// version, and the discriminator are filled when their mapping is omitted. A
+// key made in Go with GenerateKey must be mapped, since one statement inserts
+// every row; left out, InsertFrom returns an error and sends nothing.
 //
 //	db.Archive.InsertFrom(ctx, ant.Project[Archive](db.Posts.Where(old),
 //		ant.Into(&Archives.Title, &Posts.Title)))
@@ -1348,6 +1415,10 @@ func (t *Table[T]) InsertFrom(
 	}
 
 	if err := assignedTwice(model, "mappings", stmt.Columns); err != nil {
+		return 0, err
+	}
+
+	if err := keyMapped(model, stmt.Columns); err != nil {
 		return 0, err
 	}
 
@@ -1561,9 +1632,13 @@ func (t *Table[T]) UpdateMany(
 	return total, nil
 }
 
-// Truncate removes every row, faster than Delete, and cannot be used on a table
-// that others refer to unless they are empty too. It stops tracking nothing, so
-// call ClearTracked if the context holds these rows.
+// Truncate removes every row, faster than Delete. On PostgreSQL, MySQL, MariaDB,
+// and SQL Server, it runs TRUNCATE TABLE and cannot be used on a table that
+// others refer to unless they are empty too. On SQLite, it runs DELETE FROM:
+// foreign keys with ON DELETE CASCADE or SET NULL quietly delete or null child
+// rows instead of refusing, and AUTOINCREMENT is not reset (like PostgreSQL,
+// unlike MySQL and SQL Server). It stops tracking nothing, so call ClearTracked
+// if the context holds these rows.
 func (t *Table[T]) Truncate(ctx context.Context) error {
 	model, err := t.model()
 	if err != nil {
@@ -1576,7 +1651,10 @@ func (t *Table[T]) Truncate(ctx context.Context) error {
 		name = t.state.dialect.Quote(model.Table.Schema) + "." + name
 	}
 
-	_, err = t.state.exec.ExecContext(ctx, "TRUNCATE TABLE "+name)
+	_, err = t.state.exec.ExecContext(
+		t.state.withTable(ctx, model.Table),
+		dialect.SyntaxOf(t.state.dialect).TruncateCommand()+name,
+	)
 
 	return err
 }

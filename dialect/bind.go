@@ -28,7 +28,8 @@ import (
 // comments, and dollar quotes is left alone, as are operators like @>.
 //
 // On a database whose columns keep no zone, times among the bound values are put
-// in UTC, after lists are expanded, so each element is.
+// in UTC, after lists are expanded, so each element is, and each value is bound
+// as Render binds it.
 func Bind(d Dialect, query string, args []any) (string, []any, error) {
 	text, bound, err := bind(d, query, args)
 	if err != nil || len(bound) == 0 {
@@ -37,15 +38,53 @@ func Bind(d Dialect, query string, args []any) (string, []any, error) {
 
 	out := make([]any, len(bound))
 
-	for i, a := range bound {
-		out[i] = addressed(unnameSlice(a))
+	s := SyntaxOf(d)
 
-		if SyntaxOf(d).UTCTimes {
-			out[i] = utc(out[i])
-		}
+	for i, a := range bound {
+		out[i] = boundValue(s, a)
 	}
 
 	return text, out, nil
+}
+
+// coerceInt8Kind rewrites a value whose dynamic kind is int8 to int64 so a
+// driver that encodes one-byte ints as unsigned tinyint cannot wrap a negative
+// value. Named types with an int8 underlying kind are converted too, as are
+// non-nil pointers to them; a nil pointer is left as nil. Values that convert
+// themselves through driver.Valuer are left untouched, as are values of every
+// other kind.
+func coerceInt8Kind(v any) any {
+	if v == nil {
+		return v
+	}
+
+	// Keep a self-converting type's Value() implementation. A value receiver is
+	// found on v directly; a pointer receiver is found on a pointer to the named
+	// int8 kind because Arg() runs this before addressed() promotes the value.
+	if _, ok := v.(driver.Valuer); ok {
+		return v
+	}
+
+	rv := reflect.ValueOf(v)
+
+	if rv.Kind() == reflect.Int8 && reflect.PointerTo(rv.Type()).Implements(valuerType) {
+		return v
+	}
+
+	switch rv.Kind() {
+	case reflect.Int8:
+		return int64(rv.Int())
+	case reflect.Ptr:
+		if rv.IsNil() || rv.Elem().Kind() != reflect.Int8 {
+			return v
+		}
+
+		n := rv.Elem().Int()
+
+		return &n
+	}
+
+	return v
 }
 
 // addressed passes v by pointer when only its pointer converts itself, as a
@@ -97,7 +136,7 @@ func bind(d Dialect, query string, args []any) (string, []any, error) {
 		return "", nil, errors.New("ant: raw query mixes named and positional arguments")
 	case len(named) > 0:
 		return bindNamed(d, query, named)
-	case usesQuestionMarks(query, len(args)):
+	case usesQuestionMarks(d, query, len(args)):
 		return bindMarks(d, query, args)
 	}
 
@@ -420,8 +459,12 @@ func holdsTime(v reflect.Value, tr *trail) bool {
 }
 
 // pointsToTime reports whether t is a time or a pointer, however deep, to one.
-// A pointer type may point to itself, as type loop *loop does.
-func pointsToTime(t reflect.Type) bool {
+func pointsToTime(t reflect.Type) bool { return pointee(t) == timeType }
+
+// pointee returns the type at the end of a pointer type, however deep, and t
+// itself when it is none. A pointer type may point to itself, as type loop *loop
+// does, and has no end: it gives a pointer type.
+func pointee(t reflect.Type) reflect.Type {
 	var seen []reflect.Type
 
 	for t.Kind() == reflect.Pointer && !slices.Contains(seen, t) {
@@ -429,15 +472,16 @@ func pointsToTime(t reflect.Type) bool {
 		t = t.Elem()
 	}
 
-	return t == timeType
+	return t
 }
 
 func bindNamed(d Dialect, query string, named map[string]any) (string, []any, error) {
 	b := &binder{d: d}
+	esc := escapesFor(d)
 	used := map[string]string{}
 
 	for i := 0; i < len(query); {
-		if end := skipQuoted(query, i); end > i {
+		if end := skipQuoted(query, i, esc); end > i {
 			b.out.WriteString(query[i:end])
 			i = end
 
@@ -485,9 +529,10 @@ func numbered(d Dialect) bool { return d.Placeholder(1) != d.Placeholder(2) }
 
 func bindMarks(d Dialect, query string, args []any) (string, []any, error) {
 	b := &binder{d: d}
+	esc := escapesFor(d)
 
 	for i := 0; i < len(query); {
-		if end := skipQuoted(query, i); end > i {
+		if end := skipQuoted(query, i, esc); end > i {
 			b.out.WriteString(query[i:end])
 			i = end
 
@@ -510,15 +555,16 @@ func bindMarks(d Dialect, query string, args []any) (string, []any, error) {
 }
 
 // usesQuestionMarks reports whether ? marks are this query's placeholders.
-func usesQuestionMarks(query string, args int) bool {
+func usesQuestionMarks(d Dialect, query string, args int) bool {
 	if args == 0 {
 		return false
 	}
 
+	esc := escapesFor(d)
 	marks := 0
 
 	for i := 0; i < len(query); {
-		if end := skipQuoted(query, i); end > i {
+		if end := skipQuoted(query, i, esc); end > i {
 			i = end
 
 			continue
@@ -717,21 +763,56 @@ func isNameByte(c byte, first bool) bool {
 	return letter || !first && '0' <= c && c <= '9'
 }
 
+// stringEscapes says when a backslash inside a quoted literal escapes the next
+// character while scanning raw SQL.
+type stringEscapes uint8
+
+const (
+	noBackslashEscapes stringEscapes = iota
+	// backslashInQuotes treats a backslash as an escape inside '...' and "...",
+	// as MySQL and MariaDB do with the default sql_mode. Under
+	// NO_BACKSLASH_ESCAPES, SELECT 'C:\', @a bound before and now fails with
+	// does not use argument "a". That is a documented limit.
+	backslashInQuotes
+	// backslashInEStrings treats a backslash as an escape inside E'...' and
+	// e'...' strings (PostgreSQL).
+	backslashInEStrings
+)
+
+func escapesFor(d Dialect) stringEscapes {
+	if d == nil {
+		return noBackslashEscapes
+	}
+
+	s := SyntaxOf(d)
+
+	switch {
+	case s.BackslashEscapes:
+		return backslashInQuotes
+	case s.EStringBackslashEscapes:
+		return backslashInEStrings
+	default:
+		return noBackslashEscapes
+	}
+}
+
 // skipQuoted returns the end of the quoted region starting at i, or i if none
 // starts there.
-func skipQuoted(q string, i int) int {
+func skipQuoted(q string, i int, esc stringEscapes) int {
 	rest := q[i:]
 
 	switch {
 	case rest[0] == '\'', rest[0] == '"':
+		backslash := esc == backslashInQuotes ||
+			esc == backslashInEStrings && rest[0] == '\'' && eStringPrefix(q, i)
+
 		for j := 1; j < len(rest); j++ {
-			if rest[j] == rest[0] {
-				if j+1 < len(rest) && rest[j+1] == rest[0] {
-					j++
-
-					continue
-				}
-
+			switch {
+			case backslash && rest[j] == '\\':
+				j++
+			case rest[j] == rest[0] && j+1 < len(rest) && rest[j+1] == rest[0]:
+				j++
+			case rest[j] == rest[0]:
 				return i + j + 1
 			}
 		}
@@ -768,4 +849,21 @@ func skipQuoted(q string, i int) int {
 	}
 
 	return i
+}
+
+// eStringPrefix reports whether the quote at i follows a standalone E or e.
+// The byte before the E must be ASCII, not a dollar sign and not a name byte,
+// so a longer identifier or a dollar-quote tag does not read as an E-string.
+func eStringPrefix(q string, i int) bool {
+	if i == 0 || q[i-1] != 'E' && q[i-1] != 'e' {
+		return false
+	}
+
+	if i == 1 {
+		return true
+	}
+
+	c := q[i-2]
+
+	return c < 0x80 && c != '$' && !isNameByte(c, false)
 }

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -672,7 +673,48 @@ func (b *schemaBuilder) column(m *meta.Model, f *meta.Field) (*schema.Column, er
 		)
 	}
 
+	c.Fill = zeroFill(b.d, valueType, c.Type)
+
 	return c, nil
+}
+
+// zeroFill returns the literal a new NOT NULL column of Go type t fills existing
+// rows with, where the zero of its column type is empty text that t can't read:
+// JSON stored as text reads ” as a broken document, and a UUID in char(36)
+// as a broken UUID, so every old row failed to load (#471). It gives the text
+// t's own zero value writes, such as null or the zero UUID, or "" to keep the
+// column type's zero.
+func zeroFill(d *schema.Dialect, t reflect.Type, columnType string) string {
+	switch d.Types.Zero(d, columnType) {
+	case "''", "N''":
+	default:
+		return ""
+	}
+
+	valuer, ok := reflect.New(t).Elem().Interface().(driver.Valuer)
+	if !ok {
+		return ""
+	}
+
+	value, err := valuer.Value()
+	if err != nil {
+		return ""
+	}
+
+	var text string
+
+	switch v := value.(type) {
+	case string:
+		text = v
+	case []byte:
+		text = string(v)
+	}
+
+	if text == "" {
+		return ""
+	}
+
+	return d.Types.Literal(d, text)
 }
 
 // generatedKey returns the type a key the database generates is stored as. An
@@ -1310,6 +1352,26 @@ func (c *Context) ddl() (*schema.Dialect, *schema.Schema, error) {
 	return d, target, err
 }
 
+// schemaQuerier returns the concrete database/sql handle introspection runs
+// on, preserving the same transaction/connection/context binding as the
+// observing executor. schema.Querier returns the concrete *sql.Rows, so the
+// observing exec.Executor (which returns exec.Rows) cannot serve it directly.
+// This deliberately bypasses interceptors for the introspection reads (the
+// DDL still passes through the observing ExecContext); the exec.Interceptor
+// doc states the exception and TestEnsureCreatedIntrospectionBypassesInterceptors
+// pins it.
+func (s *state) schemaQuerier(ctx context.Context) schema.Querier {
+	if t := s.txOf(ctx); t != nil {
+		return t.tx
+	}
+
+	if s.conn != nil {
+		return s.conn
+	}
+
+	return s.db
+}
+
 // EnsureCreated creates the tables, indexes, and foreign keys of models that have
 // no table yet, and the enums and sequences they use that are not there, directly
 // from the structs, and leaves existing ones as they are.
@@ -1325,12 +1387,17 @@ func (c *Context) EnsureCreated(ctx context.Context) error {
 	}
 
 	// Inspect names the default schema "", which a model may name outright.
-	target, err = liveschema.Relative(ctx, d, c.state.exec, target)
+	// Introspection needs the concrete *sql.Rows schema.Querier, so it uses the
+	// physical handle the context runs on rather than the observing executor
+	// (which returns exec.Rows); this keeps transaction/connection binding.
+	q := c.state.schemaQuerier(ctx)
+
+	target, err = liveschema.Relative(ctx, d, q, target)
 	if err != nil {
 		return err
 	}
 
-	live, err := d.Inspector.Inspect(ctx, d, c.state.exec, target.Schemas)
+	live, err := d.Inspector.Inspect(ctx, d, q, target.Schemas)
 	if err != nil {
 		return err
 	}
