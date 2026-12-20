@@ -27,4 +27,4 @@ The discriminator's filter is named by the constant `meta.DiscriminatorFilter`, 
 
 Rejected: leaving the update unguarded and documenting that the caller must avoid conflicts across kinds. Every query of a discriminated model already reads only its own rows, so an upsert that could write another kind's row would break that promise silently.
 
-`Merge` has the same gap on its matched side. It is tracked in #458 and was not changed by this decision.
+[Decision 229](229-upsert-and-merge-keep-soft-deletes-and-kinds.md) closes the same gap for `Merge` (#458) by guarding each matched action, so a key held by another kind cannot trigger an insert.
