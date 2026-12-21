@@ -235,9 +235,22 @@ func TestStickyWritesCoverRawAndCommits(t *testing.T) {
 			_, err = ant.Raw[int](session, "UPDATE users SET age = 5").Exec(ctx)
 			require.NoError(t, err)
 			check(t, session, 0)
-			session = ant.Session(db)
-			_, err = ant.Raw[int](session, "UPDATE users SET age = 6 RETURNING age").All(ctx)
+		})
+
+		t.Run("raw update returning rows", func(t *testing.T) {
+			fixture.Lacks(t, target, dialect.ReturningUpdate)
+			require.NoError(t, db.Users.Insert(ctx, user("raw")))
+
+			query := "UPDATE users SET age = 6 RETURNING age"
+
+			if target.Name == "sqlserver" {
+				query = "UPDATE users SET age = 6 OUTPUT INSERTED.age"
+			}
+
+			session := ant.Session(db)
+			ages, err := ant.Raw[int](session, query).All(ctx)
 			require.NoError(t, err)
+			require.Contains(t, ages, 6)
 			check(t, session, 0)
 		})
 
